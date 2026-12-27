@@ -163,13 +163,17 @@ def extract_expense_from_pdf(file):
                     text += page_text + "\n"
         
         # --- Step 2: Fallback to OCR if text is minimal or looks garbled ---
-        if len(text.strip()) < 50: # Heuristic: if little text, it's likely an image-based PDF
+        # Skip OCR for large PDFs to avoid timeout
+        if len(text.strip()) < 50 and len(pdf_bytes) < 5 * 1024 * 1024:  # 5MB limit
             logger.info("Minimal text found. Falling back to OCR.")
-            images = convert_from_bytes(pdf_bytes)
-            ocr_text = ""
-            for img in images:
-                ocr_text += pytesseract.image_to_string(img) + "\n"
-            text = ocr_text
+            try:
+                images = convert_from_bytes(pdf_bytes, first_page=1, last_page=1)
+                ocr_text = ""
+                for img in images:
+                    ocr_text += pytesseract.image_to_string(img) + "\n"
+                text = ocr_text
+            except Exception as e:
+                logger.warning(f"OCR failed: {e}")
 
         # --- Step 3: Use improved Regex to find key details ---
         
@@ -212,30 +216,48 @@ def extract_expense_from_pdf(file):
 
     except Exception as e:
         logger.error(f"PDF parsing failed with an exception: {e}", exc_info=True)
-        st.error(f"PDF parsing failed: {e}")
     
     return extracted_data
 
-def extract_pdf_text(pdf_bytes):
+def extract_pdf_text(pdf_bytes, use_ocr=True):
     """Extract text from a PDF, with OCR fallback for image-based statements."""
     text = ""
+    
+    # Skip OCR for very large files (>10MB) to avoid timeout
+    max_size_bytes = 10 * 1024 * 1024  # 10MB
+    if len(pdf_bytes) > max_size_bytes:
+        logger.warning(f"PDF too large ({len(pdf_bytes)/1024/1024:.1f}MB), skipping OCR to prevent timeout.")
+        use_ocr = False
 
     try:
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-            for page in pdf.pages:
-                page_text = page.extract_text() or ""
-                if page_text.strip():
-                    text += page_text + "\n"
+            # Limit pages to avoid slow processing
+            max_pages = min(20, len(pdf.pages))
+            for i, page in enumerate(pdf.pages):
+                if i >= max_pages:
+                    break
+                try:
+                    page_text = page.extract_text() or ""
+                    if page_text.strip():
+                        text += page_text + "\n"
+                except Exception as e:
+                    logger.warning(f"Failed to extract text from page {i}: {e}")
     except Exception as e:
         logger.warning(f"Direct PDF text extraction failed: {e}")
 
     if len(text.strip()) >= 50:
         return text
 
+    if not use_ocr:
+        return text
+
     try:
-        images = convert_from_bytes(pdf_bytes)
+        logger.info("Starting OCR fallback...")
+        # Only convert first 5 pages to avoid timeout
+        images = convert_from_bytes(pdf_bytes, first_page=1, last_page=5)
         ocr_text = ""
-        for img in images:
+        for idx, img in enumerate(images):
+            logger.info(f"OCR processing image {idx+1}/{len(images)}...")
             ocr_text += pytesseract.image_to_string(img) + "\n"
         if ocr_text.strip():
             logger.info("OCR fallback used for PDF text extraction.")
@@ -324,74 +346,274 @@ def _normalize_amount(value):
 
 
 def _parse_hsbc_text_statement(lines):
-    """Parse HSBC bank statements that have a multi-line transaction format."""
+    """Parse HSBC bank statements with multi-line format.
+    
+    Handles multiple transactions per date by:
+    1. Detecting date headers (e.g., "13 Jul")
+    2. Processing all transactions under that date until the next date header
+    3. Extracting amount from end of transaction line
+    4. Pairing with merchant description from next line
+    """
     transactions = []
+    seen_rtp_keys = set()
     i = 0
+    max_iterations = len(lines) * 2  # Safety limit to prevent infinite loops
+    iterations = 0
+
+    # Pattern for date header: "13 Jul" at start of line
+    date_header_pattern = re.compile(r"^(\d{1,2}\s+[A-Za-z]{3})\b")
     
-    # HSBC format has transactions like:
-    # "12 Jun EFTPOS VISA AUD ARRANDALE CNR STORE 184774 6.00"
-    # followed by location "ALFREDTON AU"
-    # followed by detail line "11JUN26 184774 08:51:24 ARRANDALE CNR STORE 0.12 45.48"
-    # followed by cashback line "2% Cashback - Enjoy 184774 ALFREDTO 36 0345"
+    # Pattern for RTP NOTPROVIDED with amount on same line
+    rtp_pattern_with_amount = re.compile(r"RTP\s+NOTPROVIDED.*?([-+]?\d+(?:\.\d{2})?)\s*$", re.I)
     
-    transaction_pattern = re.compile(
-        r"^(\d{1,2}\s+[A-Za-z]{3})\s+(.*?)(\d+(?:\.\d{2})?)\s*$"
-    )
-    detail_pattern = re.compile(
-        r"^(\d{1,2}[A-Z]{3}\d{2})\s+\d+\s+[\d:]+\s+(.*?)\s+([\d.]+)\s+([\d.]+)\s*$"
-    )
+    # Pattern for RTP NOTPROVIDED without amount (amount on separate line)
+    rtp_pattern_without_amount = re.compile(r"RTP\s+NOTPROVIDED\s*$", re.I)
     
+    # Pattern for transaction detail line with amount (e.g., "12JUL26 ATMA896 15:59:54 0345 VISA AUD 123.12")
+    # Simplified to avoid catastrophic backtracking - look for decimals at end only
+    detail_line_pattern = re.compile(r"\d+\.\d{2}\s*$")
+    
+    # Pattern for EFTPOS lines
+    eftpos_pattern = re.compile(r"^EFTPOS.*?([-+]?\d+(?:\.\d{2})?)\s*$", re.I)
+    
+    five_column_header_pattern = re.compile(r"date|description|debit|credit|balance", re.I)
+    income_keywords = ["rtp", "transfer", "deposit", "credit", "refund", "salary", "payroll"]
+
+    def add_income_row(date_value, amount_value):
+        normalized = abs(_normalize_amount(amount_value))
+        key = (str(date_value).strip(), round(normalized, 2))
+        if key in seen_rtp_keys:
+            return
+        seen_rtp_keys.add(key)
+        transactions.append({
+            "Date": date_value,
+            "Description": "Transfer In",
+            "Category": "Income",
+            "Amount": normalized,
+        })
+
     while i < len(lines):
+        iterations += 1
+        if iterations > max_iterations:
+            logger.warning(f"HSBC parser reached iteration limit ({max_iterations}). Stopping to prevent hang.")
+            break
+        
         line = lines[i].strip()
         i += 1
-        
-        # Skip headers and empty lines
+
+        # Skip empty lines, headers, and special markers
         if not line or any(h in line.lower() for h in ['date', 'transaction', 'balance', 'total', 'closing']):
             continue
+
+        if five_column_header_pattern.search(line):
+            continue
+
+        # Handle RTP/income transfers (before date header detection)
+        lower_line = line.lower()
+        rtp_match = rtp_pattern_with_amount.search(line)
+        if rtp_match:
+            amount = rtp_match.group(1)
+            # Try to find a date on this line or look backwards
+            date_in_line = re.search(r"(\d{1,2}\s+[A-Za-z]{3})", line)
+            if date_in_line:
+                add_income_row(date_in_line.group(1), amount)
+                continue
+            # Look backwards for a date header
+            for idx in range(i - 2, max(-1, i - 10), -1):
+                if idx >= 0:
+                    prev_match = date_header_pattern.search(lines[idx])
+                    if prev_match:
+                        add_income_row(prev_match.group(1), amount)
+                        break
+            continue
         
-        # Look for HSBC transaction line: "12 Jun EFTPOS VISA AUD ... MERCHANT 12345 6.00"
-        match = transaction_pattern.match(line)
-        if match:
-            date_str, desc_part, amount_str = match.groups()
-            amount = _normalize_amount(amount_str)
+        # Handle RTP without amount on same line (amount on separate line)
+        rtp_match_no_amt = rtp_pattern_without_amount.search(line)
+        if rtp_match_no_amt:
+            # Try to find a date on this line
+            date_in_line = re.search(r"(\d{1,2}\s+[A-Za-z]{3})", line)
+            current_rtp_date = date_in_line.group(1) if date_in_line else None
             
-            # Skip the merchant location line if next line is just location
-            if i < len(lines) and lines[i].strip() and not re.search(r'\d', lines[i].strip()):
-                i += 1  # Skip location line
+            # Look ahead for amount line
+            for look_ahead_idx in range(i, min(i + 10, len(lines))):
+                look_ahead_line = lines[look_ahead_idx].strip()
+                # Check if this is an amount line (starts with decimal number)
+                amount_match = re.match(r"^([-+]?\d+(?:\.\d{2})?)\s", look_ahead_line)
+                if amount_match and current_rtp_date:
+                    amount = amount_match.group(1)
+                    add_income_row(current_rtp_date, amount)
+                    # Skip ahead past the descriptive and timestamp lines
+                    i = look_ahead_idx + 1
+                    break
+            continue
+        
+        # Check if this line starts with a date header (e.g., "13 Jul")
+        date_match = date_header_pattern.match(line)
+        if date_match:
+            current_date = date_match.group(1)
+            remainder_after_date = line[date_match.end():].strip()
             
-            # Check for detail line with timestamp
-            if i < len(lines):
-                detail_line = lines[i].strip()
-                detail_match = detail_pattern.match(detail_line)
-                if detail_match:
-                    detail_date, detail_desc, debit_or_cashback, balance = detail_match.groups()
-                    i += 1  # Move past detail line
+            # If there's content after the date, check if it's a transaction
+            if remainder_after_date:
+                amount_match = re.search(r"([-+]?\d+(?:\.\d{2})?)\s*$", remainder_after_date)
+                if amount_match:
+                    amount = amount_match.group(1)
+                    desc = remainder_after_date[:amount_match.start()].strip()
                     
-                    # Clean up description
-                    full_desc = (desc_part or detail_desc).strip()
-                    if len(full_desc) > 100:
-                        full_desc = full_desc[:100]
+                    # Try to get merchant from next line
+                    merchant = ""
+                    if i < len(lines):
+                        next_potential_merchant = lines[i].strip()
+                        if next_potential_merchant and not date_header_pattern.match(next_potential_merchant):
+                            merchant = next_potential_merchant
+                            i += 1
+                    
+                    full_desc = (desc + " " + merchant).strip()[:100]
+                    is_income = any(kw in full_desc.lower() for kw in income_keywords)
                     
                     transactions.append({
-                        "Date": date_str,  # Keep as "12 Jun" for later parsing
+                        "Date": current_date,
                         "Description": full_desc or "Bank Transaction",
-                        "Category": "Expense",
-                        "Amount": -abs(amount)
+                        "Category": "Income" if is_income else "Expense",
+                        "Amount": abs(_normalize_amount(amount)) if is_income else -abs(_normalize_amount(amount))
                     })
+            
+            # Process all subsequent transaction lines under this date
+            while i < len(lines):
+                iterations += 1
+                if iterations > max_iterations:
+                    logger.warning(f"HSBC parser reached iteration limit ({max_iterations}). Stopping to prevent hang.")
+                    break
+                next_line = lines[i].strip()
+                
+                # Stop if we hit the next date header
+                if date_header_pattern.match(next_line):
+                    break
+                
+                # Skip empty lines
+                if not next_line:
+                    i += 1
+                    continue
+                
+                # Stop on headers/section markers
+                if five_column_header_pattern.search(next_line):
+                    i += 1
+                    break
+                
+                # Handle RTP/income transfers
+                rtp_match = rtp_pattern_with_amount.match(next_line)
+                if rtp_match:
+                    amount = rtp_match.group(1)
+                    add_income_row(current_date, amount)
                     
-                    # Skip cashback line if present
-                    if i < len(lines) and "cashback" in lines[i].lower():
+                    # Skip the description lines that follow (ANZBAU3..., timestamp, etc)
+                    # Start at i + 1 since lines[i] is the RTP line itself, and would
+                    # otherwise re-match rtp_pattern_with_amount and stall the scan.
+                    j = i + 1
+                    while j < len(lines):
+                        skip_line = lines[j].strip()
+                        if not skip_line:
+                            j += 1
+                            continue
+                        # Stop when we hit another transaction line or date
+                        if date_header_pattern.match(skip_line) or eftpos_pattern.match(skip_line) or rtp_pattern_with_amount.match(skip_line):
+                            break
+                        # Skip timestamp lines like "23JUL2026 18:35:44"
+                        if re.match(r"^\d{1,2}[A-Z]{3}\d{2,4}\s+\d{1,2}:\d{2}:\d{2}", skip_line):
+                            j += 1
+                            break
+                        j += 1
+                    i = j
+                    continue
+                
+                # Handle RTP without amount (amount on next lines)
+                rtp_match_no_amt = rtp_pattern_without_amount.match(next_line)
+                if rtp_match_no_amt:
+                    found_amount = False
+                    # Look ahead for amount line
+                    for look_ahead_idx in range(i, min(i + 10, len(lines))):
+                        look_ahead_line = lines[look_ahead_idx].strip()
+                        # Check if this is an amount line (starts with decimal number)
+                        amount_match = re.match(r"^([-+]?\d+(?:\.\d{2})?)\s", look_ahead_line)
+                        if amount_match:
+                            amount = amount_match.group(1)
+                            add_income_row(current_date, amount)
+                            # Skip to after the amount line
+                            i = look_ahead_idx + 1
+                            found_amount = True
+                            break
+                    if not found_amount:
+                        # Skip this line if we couldn't find amount
                         i += 1
                     continue
-            
-            # If no detail line, use the transaction as-is
-            transactions.append({
-                "Date": date_str,
-                "Description": (desc_part or "Bank Transaction").strip(),
-                "Category": "Expense",
-                "Amount": -abs(amount)
-            })
-    
+                
+                # Handle EFTPOS transactions
+                lower_next = next_line.lower()
+                if "rtp" in lower_next or any(kw in lower_next for kw in ["transfer in", "deposit", "refund", "salary", "payroll"]):
+                    decimal_amounts = re.findall(r"[-+]?\$?\d[\d,]*\.\d{2}", next_line)
+                    if decimal_amounts:
+                        add_income_row(current_date, decimal_amounts[0])
+                    i += 1
+                    continue
+                
+                # Handle EFTPOS transactions
+                eftpos_match = eftpos_pattern.match(next_line)
+                if eftpos_match:
+                    amount = eftpos_match.group(1)
+                    desc = next_line[:eftpos_match.start(1)].strip()
+                    
+                    # Get merchant from next line if available
+                    merchant = ""
+                    if i + 1 < len(lines):
+                        potential_merchant = lines[i + 1].strip()
+                        if potential_merchant and not date_header_pattern.match(potential_merchant) and not eftpos_pattern.match(potential_merchant):
+                            merchant = potential_merchant
+                            i += 2
+                        else:
+                            i += 1
+                    else:
+                        i += 1
+                    
+                    full_desc = (desc + " " + merchant).strip()[:100]
+                    transactions.append({
+                        "Date": current_date,
+                        "Description": full_desc or "EFTPOS Transaction",
+                        "Category": "Expense",
+                        "Amount": -abs(_normalize_amount(amount))
+                    })
+                    continue
+                
+                # Handle detail lines with timestamp (e.g., "12JUL26 ATMA896 15:59:54 0345 VISA AUD 123.12")
+                detail_match = detail_line_pattern.search(next_line)
+                if detail_match:
+                    # Extract the amount from the end of the line
+                    amount_str = detail_match.group(0).strip()
+                    amount = amount_str
+                    desc = next_line[:detail_match.start()].strip()
+                    
+                    # Try to get merchant from next line
+                    merchant = ""
+                    if i < len(lines):
+                        potential_merchant = lines[i].strip()
+                        if potential_merchant and not date_header_pattern.match(potential_merchant) and not detail_line_pattern.search(potential_merchant):
+                            merchant = potential_merchant
+                            i += 1
+                    
+                    full_desc = (desc + " " + merchant).strip()[:100]
+                    is_income = any(kw in full_desc.lower() for kw in income_keywords)
+                    
+                    transactions.append({
+                        "Date": current_date,
+                        "Description": full_desc or "Bank Transaction",
+                        "Category": "Income" if is_income else "Expense",
+                        "Amount": abs(_normalize_amount(amount)) if is_income else -abs(_normalize_amount(amount))
+                    })
+                    i += 1
+                    continue
+                
+                # If line doesn't match any pattern, skip it
+                i += 1
+
     return transactions
 
 
@@ -593,10 +815,12 @@ def process_uploaded_pdf(file):
     """
     pdf_bytes = file.getvalue()  # Read the bytes once
     logger.info("Inside process uploaded file.")
+    logger.info(f"PDF file size: {len(pdf_bytes)/1024/1024:.2f}MB")
+    
     text = extract_pdf_text(pdf_bytes)
 
     if not text.strip():
-        logger.info("No text was extracted from the uploaded PDF.")
+        logger.warning("No text was extracted from the uploaded PDF.")
 
     table_df = parse_pdf_tables_to_dataframe(pdf_bytes)
     if not table_df.empty:
