@@ -19,7 +19,7 @@ parent_dir = os.path.dirname(current_dir)
 if parent_dir not in sys.path:
     sys.path.append(parent_dir)
 
-from auth import display_logout
+from auth import check_auth, display_logout
 
 # --- 1. DATABASE SETUP & UTILITIES ---
 
@@ -373,6 +373,7 @@ def get_category_from_vendor(vendor_name):
 # --- 2. UI & PAGE LOGIC ---
 
 st.set_page_config(page_title="Expense Tracker", layout="wide", page_icon="💳")
+check_auth()
 display_logout() # Assumes main_app.py has already handled authentication
 
 st.title("🧾 Expense Logging Console")
