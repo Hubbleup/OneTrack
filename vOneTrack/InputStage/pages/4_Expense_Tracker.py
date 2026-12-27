@@ -216,65 +216,374 @@ def extract_expense_from_pdf(file):
     
     return extracted_data
 
-def parse_bank_statement_text(statement_text):
+def extract_pdf_text(pdf_bytes):
+    """Extract text from a PDF, with OCR fallback for image-based statements."""
+    text = ""
+
+    try:
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            for page in pdf.pages:
+                page_text = page.extract_text() or ""
+                if page_text.strip():
+                    text += page_text + "\n"
+    except Exception as e:
+        logger.warning(f"Direct PDF text extraction failed: {e}")
+
+    if len(text.strip()) >= 50:
+        return text
+
+    try:
+        images = convert_from_bytes(pdf_bytes)
+        ocr_text = ""
+        for img in images:
+            ocr_text += pytesseract.image_to_string(img) + "\n"
+        if ocr_text.strip():
+            logger.info("OCR fallback used for PDF text extraction.")
+            return ocr_text
+    except Exception as e:
+        logger.warning(f"OCR fallback failed: {e}")
+
+    return text
+
+
+def _parse_hsbc_statement(pdf_bytes):
     """
-    Parses the raw text of a bank statement to identify and categorize transactions.
-    (This function is moved from the conflicting file).
+    A dedicated parser for HSBC statements that uses pdfplumber's table extraction
+    to build a structured DataFrame before processing transactions.
     """
-    lines = statement_text.strip().split('\n')
     transactions = []
-    date_regex = re.compile(r'^\d{2}\s[A-Z][a-z]{2}')
-    current_date = None
+    table_settings = {
+        "vertical_strategy": "text",
+        "horizontal_strategy": "text",
+        "snap_tolerance": 3,
+        "join_tolerance": 3,
+    }
+
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        all_rows = []
+        for page in pdf.pages:
+            tables = page.extract_tables(table_settings=table_settings)
+            for table in tables:
+                for row in table:
+                    cleaned_row = [cell.strip() if cell else "" for cell in row]
+                    if any(cleaned_row):
+                        all_rows.append(cleaned_row)
+
+    if not all_rows:
+        return []
+
+    df = pd.DataFrame(all_rows)
+
+    # Find the header row and set it as columns
+    for idx, row in df.iterrows():
+        if any("date" in str(cell).lower() for cell in row if cell):
+            df.columns = [str(c).lower() for c in df.iloc[idx]]
+            df = df.iloc[idx + 1:].reset_index(drop=True)
+            break
+
+    # Identify debit and credit columns
+    debit_col = next((c for c in df.columns if 'debit' in c), None)
+    credit_col = next((c for c in df.columns if 'credit' in c), None)
+    date_col = next((c for c in df.columns if 'date' in c), None)
+    desc_col = next((c for c in df.columns if 'description' in c), None)
+
+    if not all([date_col, desc_col]):
+        return [] # Not a valid transaction table
+
+    for _, row in df.iterrows():
+        try:
+            date_str = row[date_col]
+            desc = row[desc_col]
+            debit = float(str(row.get(debit_col, '0')).replace(',', '')) if debit_col else 0.0
+            credit = float(str(row.get(credit_col, '0')).replace(',', '')) if credit_col else 0.0
+
+            if credit > 0:
+                category = "RTP Cashback" if "cashback" in desc.lower() else "Bank Transfer"
+                transactions.append({"Date": date_str, "Description": category, "Category": "Income", "Amount": credit})
+            else:
+                transactions.append({"Date": date_str, "Description": desc, "Category": "Expense", "Amount": -debit})
+        except (ValueError, TypeError):
+            continue
+    return transactions
+
+def _normalize_amount(value):
+    """Convert statement amounts like $1,234.50 or (45.00) into floats."""
+    if value is None:
+        return 0.0
+    text = str(value).strip().replace('$', '').replace(',', '')
+    if not text:
+        return 0.0
+    if text.startswith('(') and text.endswith(')'):
+        text = f'-{text[1:-1]}'
+    if text.startswith('+'):
+        text = text[1:]
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def _parse_hsbc_text_statement(lines):
+    """Parse HSBC bank statements that have a multi-line transaction format."""
+    transactions = []
+    i = 0
     
-    for line in lines:
-        if date_regex.match(line):
-            parts = line.split()
-            current_date = " ".join(parts[0:2])
-            description = " ".join(parts[2:])
-        else:
-            description = line.strip()
-
-        if "2% Cashback - Enjoy" in description:
-            try:
-                amount_str = description.split()[0]
-                amount = float(amount_str)
-                transactions.append({"Date": current_date, "Description": "RTP Cashback", "Category": "Income", "Amount": amount})
-            except (ValueError, IndexError):
-                continue
-
-        elif "RTP NOTPROVIDED" in description:
-            # This rule now correctly handles both RTP transfers and personal transfers
-            try:
-                amount_str = description.split()[1] if "PERSONAL TRANSFER" in description else description.split()[-1]
-                amount = float(amount_str)
-                desc = "Personal Offset Transfer" if "PERSONAL TRANSFER" in description else "RTP Deposit"
-                transactions.append({"Date": current_date, "Description": desc, "Category": "Income", "Amount": amount})
-            except (ValueError, IndexError):
-                continue
-
-        elif description.startswith("EFTPOS VISA AUD"):
-            try:
-                # Extract the amount, which is the first number after the merchant name
-                amount_str = re.search(r'(\d+\.\d{2})', description).group(1)
-                amount = float(amount_str)
-                
-                # Clean up the merchant name
-                merchant = description.replace("EFTPOS VISA AUD", "").strip()
-                # Remove numbers and trailing text to get a cleaner name
-                merchant = re.sub(r'\s+\d.*', '', merchant).strip() 
-
-                transactions.append({
-                    "Date": current_date,
-                    "Description": merchant,
-                    "Category": "Expense",
-                    "Amount": -amount # Represent expenses as negative
-                })
-            except (AttributeError, ValueError):
-                continue
-
-    if not transactions:
-        return pd.DataFrame()
+    # HSBC format has transactions like:
+    # "12 Jun EFTPOS VISA AUD ARRANDALE CNR STORE 184774 6.00"
+    # followed by location "ALFREDTON AU"
+    # followed by detail line "11JUN26 184774 08:51:24 ARRANDALE CNR STORE 0.12 45.48"
+    # followed by cashback line "2% Cashback - Enjoy 184774 ALFREDTO 36 0345"
+    
+    transaction_pattern = re.compile(
+        r"^(\d{1,2}\s+[A-Za-z]{3})\s+(.*?)(\d+(?:\.\d{2})?)\s*$"
+    )
+    detail_pattern = re.compile(
+        r"^(\d{1,2}[A-Z]{3}\d{2})\s+\d+\s+[\d:]+\s+(.*?)\s+([\d.]+)\s+([\d.]+)\s*$"
+    )
+    
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
         
+        # Skip headers and empty lines
+        if not line or any(h in line.lower() for h in ['date', 'transaction', 'balance', 'total', 'closing']):
+            continue
+        
+        # Look for HSBC transaction line: "12 Jun EFTPOS VISA AUD ... MERCHANT 12345 6.00"
+        match = transaction_pattern.match(line)
+        if match:
+            date_str, desc_part, amount_str = match.groups()
+            amount = _normalize_amount(amount_str)
+            
+            # Skip the merchant location line if next line is just location
+            if i < len(lines) and lines[i].strip() and not re.search(r'\d', lines[i].strip()):
+                i += 1  # Skip location line
+            
+            # Check for detail line with timestamp
+            if i < len(lines):
+                detail_line = lines[i].strip()
+                detail_match = detail_pattern.match(detail_line)
+                if detail_match:
+                    detail_date, detail_desc, debit_or_cashback, balance = detail_match.groups()
+                    i += 1  # Move past detail line
+                    
+                    # Clean up description
+                    full_desc = (desc_part or detail_desc).strip()
+                    if len(full_desc) > 100:
+                        full_desc = full_desc[:100]
+                    
+                    transactions.append({
+                        "Date": date_str,  # Keep as "12 Jun" for later parsing
+                        "Description": full_desc or "Bank Transaction",
+                        "Category": "Expense",
+                        "Amount": -abs(amount)
+                    })
+                    
+                    # Skip cashback line if present
+                    if i < len(lines) and "cashback" in lines[i].lower():
+                        i += 1
+                    continue
+            
+            # If no detail line, use the transaction as-is
+            transactions.append({
+                "Date": date_str,
+                "Description": (desc_part or "Bank Transaction").strip(),
+                "Category": "Expense",
+                "Amount": -abs(amount)
+            })
+    
+    return transactions
+
+
+def _parse_generic_statement(lines):
+    """Parse common statement row layouts without assuming one exact bank format."""
+    transactions = []
+    date_pattern = re.compile(
+        r"^(?P<date>\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}\s+[A-Za-z]{3}\s+\d{4})\s+"
+    )
+
+    for line in lines:
+        clean = ' '.join(line.strip().split())
+        if not clean or clean.lower().startswith(('date', 'description', 'transaction', 'posted', 'details', 'transaction date')):
+            continue
+        if not re.search(r'\d', clean):
+            continue
+
+        if ',' in clean and clean.count(',') >= 3:
+            parts = [p.strip() for p in clean.split(',')]
+            if len(parts) >= 4 and re.search(r'\d{1,2}[/-]\d{1,2}[/-]\d{2,4}', parts[0]):
+                date_str, desc, debit_text, credit_text = parts[:4]
+                debit = _normalize_amount(debit_text)
+                credit = _normalize_amount(credit_text)
+                if credit > 0:
+                    transactions.append({"Date": date_str, "Description": desc or "Bank Transfer", "Category": "Income", "Amount": credit})
+                elif debit > 0:
+                    transactions.append({"Date": date_str, "Description": desc or "Bank Debit", "Category": "Expense", "Amount": -debit})
+                continue
+
+        date_match = date_pattern.match(clean)
+        if not date_match:
+            continue
+
+        date_str = date_match.group('date')
+        remainder = clean[date_match.end():].strip()
+        if not remainder:
+            continue
+
+        amount_matches = re.findall(r"[-+]?\$?[\d,]+(?:\.\d{2})?", remainder)
+        if not amount_matches:
+            continue
+
+        desc = remainder
+        for amount_text in amount_matches:
+            desc = desc.replace(amount_text, '').strip()
+
+        if not desc:
+            continue
+
+        # Handle lines with one amount or two amounts (debit and credit)
+        if len(amount_matches) >= 2:
+            debit = _normalize_amount(amount_matches[-2])
+            credit = _normalize_amount(amount_matches[-1])
+            if credit > 0:
+                transactions.append({
+                    "Date": date_str,
+                    "Description": desc or "Bank Transfer",
+                    "Category": "Income",
+                    "Amount": credit
+                })
+            elif debit > 0:
+                transactions.append({
+                    "Date": date_str,
+                    "Description": desc or "Bank Debit",
+                    "Category": "Expense",
+                    "Amount": -debit
+                })
+        else:
+            amount = _normalize_amount(amount_matches[0])
+            income_keywords = ["salary", "payroll", "deposit", "refund", "cashback", "interest", "transfer", "credit"]
+            if any(keyword in desc.lower() for keyword in income_keywords):
+                transactions.append({
+                    "Date": date_str,
+                    "Description": desc or "Statement Entry",
+                    "Category": "Income",
+                    "Amount": amount
+                })
+            else:
+                transactions.append({
+                    "Date": date_str,
+                    "Description": desc or "Statement Entry",
+                    "Category": "Expense",
+                    "Amount": -abs(amount)
+                })
+
+    return transactions
+
+
+def parse_bank_statement_text(statement_text):
+    """Parse a scanned or text-based bank statement into a DataFrame."""
+    lines = [line for line in (statement_text or '').splitlines() if line.strip()]
+    
+    # Check for HSBC statement format
+    if any("HSBC" in line for line in lines):
+        logger.info("HSBC text format detected. Using HSBC text parser.")
+        transactions = _parse_hsbc_text_statement(lines)
+        if transactions:
+            return pd.DataFrame(transactions)
+    
+    logger.info("Using generic statement parser.")
+    transactions = _parse_generic_statement(lines)
+    return pd.DataFrame(transactions)
+
+
+def parse_pdf_tables_to_dataframe(pdf_bytes):
+    """Extract all transactions from downloaded bank PDF tables, even when headers vary."""
+    rows = []
+    try:
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            for page in pdf.pages:
+                for table in page.extract_tables() or []:
+                    for row in table:
+                        cleaned = [str(cell).strip() if cell is not None else '' for cell in row]
+                        if any(cleaned):
+                            rows.append(cleaned)
+    except Exception as e:
+        logger.warning(f"Table extraction failed: {e}")
+        return pd.DataFrame()
+
+    if not rows:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return pd.DataFrame()
+
+    header_candidates = [
+        'transaction date', 'date', 'posted date', 'date posted', 'description', 'details',
+        'debit', 'credit', 'withdrawal', 'deposit', 'amount', 'amount in', 'amount out'
+    ]
+    header_index = None
+    for idx, row in df.iterrows():
+        row_values = [str(cell).lower() for cell in row.tolist()]
+        if any(any(candidate in value for candidate in header_candidates) for value in row_values):
+            header_index = idx
+            break
+
+    if header_index is not None:
+        header = [str(cell).lower() for cell in df.iloc[header_index].tolist()]
+        data_df = df.iloc[header_index + 1:].reset_index(drop=True)
+    else:
+        header = []
+        data_df = df.reset_index(drop=True)
+
+    transactions = []
+    for _, row in data_df.iterrows():
+        cells = [str(cell).strip() for cell in row.tolist()]
+        if not any(cells):
+            continue
+
+        date_candidates = [c for c in cells if re.search(r'\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]{3}\s+\d{4}', c)]
+        if not date_candidates:
+            continue
+
+        date_val = date_candidates[0]
+        money_values = [c for c in cells if re.search(r'[-+]?\$?[\d,]+(?:\.\d{2})?$', c)]
+        if not money_values:
+            continue
+
+        money_value = [v for v in money_values if v and v not in ('0', '0.00', '$0.00', '0.0')]
+        if not money_value:
+            continue
+
+        desc_candidates = [c for c in cells if c and c not in date_candidates and c not in money_values]
+        desc_val = desc_candidates[0] if desc_candidates else 'Bank Transaction'
+
+        if len(money_values) >= 2:
+            credit = next((v for v in money_values if v.startswith('+') or 'credit' in ' '.join(cells).lower()), None)
+            debit = next((v for v in money_values if v.startswith('-') or ('debit' in ' '.join(cells).lower() and v == money_values[0])), None)
+            if credit is not None:
+                amount = _normalize_amount(credit)
+                category = 'Income'
+            elif debit is not None:
+                amount = -abs(_normalize_amount(debit))
+                category = 'Expense'
+            else:
+                amount = _normalize_amount(money_values[0])
+                category = 'Expense' if amount < 0 else 'Income'
+        else:
+            amount = _normalize_amount(money_values[0])
+            category = 'Expense' if amount < 0 else 'Income'
+            if category == 'Income' and not any(keyword in desc_val.lower() for keyword in ['salary', 'payroll', 'deposit', 'refund', 'cashback', 'credit', 'transfer']):
+                category = 'Expense'
+                amount = -abs(amount)
+
+        transactions.append({
+            'Date': date_val,
+            'Description': desc_val,
+            'Category': category,
+            'Amount': amount,
+        })
+
     return pd.DataFrame(transactions)
 
 def process_uploaded_pdf(file):
@@ -282,28 +591,46 @@ def process_uploaded_pdf(file):
     Intelligently processes an uploaded PDF, determines if it's a receipt or statement,
     and returns a DataFrame of found transactions.
     """
-    text = ""
-    pdf_bytes = file.getvalue()
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for page in pdf.pages:
-            page_text = page.extract_text(x_tolerance=2) # More tolerant text extraction
-            if page_text:
-                text += page_text + "\n"
+    pdf_bytes = file.getvalue()  # Read the bytes once
+    logger.info("Inside process uploaded file.")
+    text = extract_pdf_text(pdf_bytes)
 
-    # Heuristic: Bank statements usually contain these specific phrases.
-    if "EFTPOS VISA AUD" in text or "Statement period" in text:
-        logger.info("Detected Bank Statement format.")
-        return parse_bank_statement_text(text)
-    else:
-        logger.info("Detected Receipt format.")
-        receipt_data = extract_expense_from_pdf(file)
-        if receipt_data.get('amount') and receipt_data.get('vendor'):
-            return pd.DataFrame([{
-                "Date": receipt_data['date'],
-                "Description": receipt_data['vendor'],
-                "Category": "Expense", # Default category for receipts
-                "Amount": -receipt_data['amount']
-            }])
+    if not text.strip():
+        logger.info("No text was extracted from the uploaded PDF.")
+
+    table_df = parse_pdf_tables_to_dataframe(pdf_bytes)
+    if not table_df.empty:
+        logger.info("Detected bank statement format from table extraction.")
+        return table_df
+
+    if "HSBC" in text.upper():
+        logger.info("HSBC statement format detected. Using text-based HSBC parser.")
+        lines = [line for line in text.splitlines() if line.strip()]
+        transactions = _parse_hsbc_text_statement(lines)
+        if transactions:
+            return pd.DataFrame(transactions)
+        logger.warning("HSBC text parser found no transactions, falling back to generic parser.")
+
+    statement_like = any(
+        re.search(r"\d{1,2}[/-]\d{1,2}[/-]\d{2,4}", line) and re.search(r"[-+]?\$?[\d,]+(?:\.\d{2})?", line)
+        for line in text.splitlines()
+    ) or any(keyword in text.lower() for keyword in ["statement period", "transaction date", "debit", "credit", "eftpos", "visa", "bank account"])
+
+    if statement_like:
+        logger.info("Detected bank statement format using generic statement parser.")
+        df = parse_bank_statement_text(text)
+        if not df.empty:
+            return df
+
+    logger.info("Detected Receipt format.")
+    receipt_data = extract_expense_from_pdf(file)
+    if receipt_data.get('amount') and receipt_data.get('vendor'):
+        return pd.DataFrame([{
+            "Date": receipt_data['date'],
+            "Description": receipt_data['vendor'],
+            "Category": "Expense",
+            "Amount": -receipt_data['amount']
+        }])
     return pd.DataFrame()
 
 @st.cache_data(ttl=3600)
@@ -389,9 +716,13 @@ with tab_importer:
     uploaded_file = st.file_uploader("Upload a PDF file", type="pdf", key="expense_pdf_uploader")
 
     if uploaded_file:
-        if 'processed_transactions' not in st.session_state:
-            with st.spinner("Reading and analyzing PDF..."):
-                st.session_state['processed_transactions'] = process_uploaded_pdf(uploaded_file)
+        with st.spinner("Reading and analyzing PDF..."):
+            result = process_uploaded_pdf(uploaded_file)
+            st.session_state['processed_transactions'] = result
+            if result.empty:
+                st.error(f"⚠️ Parser returned empty DataFrame. Check logs for details.")
+            else:
+                st.success(f"✅ Detected {len(result)} transactions")
 
     if 'processed_transactions' in st.session_state:
         df_processed = st.session_state['processed_transactions']
@@ -405,7 +736,7 @@ with tab_importer:
             if not income_df.empty:
                 st.subheader("✅ Detected Income")
                 st.caption("The following income transactions were found and will be ignored by the expense saver.")
-                st.dataframe(income_df[['Date', 'Description', 'Amount']].style.format({"Amount": "${:,.2f}"}), use_container_width=True, hide_index=True)
+                st.dataframe(income_df[['Date', 'Description', 'Amount']].style.format({"Amount": "${:,.2f}"}), width='stretch', hide_index=True)
                 st.divider()
 
             st.subheader("Step 1: Review Detected Transactions")
@@ -418,9 +749,24 @@ with tab_importer:
             # Auto-categorize and store in a new 'CombinedCategory' column
             expenses_df['Category'] = expenses_df['Vendor'].apply(get_category_from_vendor)
 
-            expenses_df['Date'] = expenses_df['Date'].apply(
-                lambda x: pd.to_datetime(f"{x} {datetime.now().year}", format='%d %b %Y') if isinstance(x, str) else pd.to_datetime(x)
-            )
+            # Parse dates robustly - handle "12 Jun", "12/Jun/26", etc.
+            def parse_date(x):
+                if not isinstance(x, str):
+                    return pd.to_datetime(x)
+                # Try adding current year for "12 Jun" format
+                try:
+                    return pd.to_datetime(f"{x} {datetime.now().year}", format='%d %b %Y')
+                except:
+                    pass
+                # Try parsing if it already has a year
+                try:
+                    return pd.to_datetime(x)
+                except:
+                    pass
+                # Fallback: return NaT
+                return pd.NaT
+            
+            expenses_df['Date'] = expenses_df['Date'].apply(parse_date)
             expenses_df['Approve'] = True
 
             # Store original for comparison
@@ -434,7 +780,7 @@ with tab_importer:
                     "Category": st.column_config.SelectboxColumn("Category", options=get_flat_categories_from_db(), required=True),
                     "Amount ($)": st.column_config.NumberColumn(format="$%.2f"),
                 },
-                use_container_width=True, hide_index=True, num_rows="dynamic"
+                width='stretch', hide_index=True, num_rows="dynamic"
             )
 
             st.subheader("Step 2: Visualize and Save")
@@ -459,10 +805,10 @@ with tab_importer:
 
                     fig = px.pie(chart_df, names='MainCategory', values='Amount ($)', title='Income vs. Spending by Category', hole=0.3)
                     fig.update_traces(textposition='inside', textinfo='percent+label')
-                    st.plotly_chart(fig, use_container_width=True)
+                    st.plotly_chart(fig, width='stretch')
                 with col2:
                     st.write(f"You are about to save **{len(approved_transactions)}** expenses.")
-                    if st.button(f"💾 Save {len(approved_transactions)} Approved Expenses", type="primary", use_container_width=True):
+                    if st.button(f"💾 Save {len(approved_transactions)} Approved Expenses", type="primary", width='stretch'):
                         saved_count = 0
                         with st.spinner("Saving to database and learning your preferences..."):
                             # Compare the final approved version with the original to find changes
@@ -510,7 +856,7 @@ with tab_history:
                          labels={'amount': 'Total Spent ($)'},
                          text_auto='.2f')
             fig.update_layout(template="plotly_white")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width='stretch')
         else:
             st.info("No expense data available to generate charts.")
     except Exception as e:
@@ -520,7 +866,7 @@ with tab_history:
     st.subheader("Recent Expense History")
     try:
         df_expenses = pd.read_sql('SELECT expense_date as "Date", vendor as "Vendor", category as "Category", amount as "Amount", description as "Description" FROM "Expenses" ORDER BY expense_date DESC, id DESC LIMIT 50', get_engine())
-        st.dataframe(df_expenses.style.format({"Amount": "${:,.2f}"}), use_container_width=True, hide_index=True)
+        st.dataframe(df_expenses.style.format({"Amount": "${:,.2f}"}), width='stretch', hide_index=True)
     except Exception as e:
         st.info("No expenses logged yet.")
 
@@ -534,7 +880,7 @@ with tab_categories:
         edited_mappings = st.data_editor(
             mapping_df,
             num_rows="dynamic",
-            use_container_width=True,
+            width='stretch',
             column_config={
                 "vendor_keyword": "Vendor Keyword (must be in ALL CAPS)",
                 "category": st.column_config.SelectboxColumn("Category", options=get_flat_categories_from_db(), required=True)
