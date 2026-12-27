@@ -21,11 +21,14 @@ if parent_dir not in sys.path:
 # Internal Imports
 from Portfolio_updater import PortfolioUpdater 
 from uploadtoGSfromDB import upload_db_to_sheet # This import seems unused here, but we'll leave it.
-from auth import display_logout
+from auth import check_auth, display_logout
 from event_alerter import check_stock_price_alerts, init_price_alerts_table, send_daily_stock_summary
 from utils import show_sync_status, get_db_engine
+from portfolio_metrics import calculate_cost_aud, calculate_return_percentage
 
 # --- 2. BACKGROUND SYNC ENGINE ---
+check_auth()
+
 if 'sync_started' not in st.session_state:
     updater = PortfolioUpdater()
     # daemon=True ensures the thread closes when the app stops
@@ -104,8 +107,8 @@ def get_portfolio_with_history(df):
     df['7D Trend'] = history_sparklines
     return df
 
-def get_investment_data():
-    """Aggregates investment data from SQLite."""
+def get_investment_data(fx_rates):
+    """Aggregates investment data and values purchase costs in AUD."""
     engine = get_db_engine()
     # Fetch raw data to apply conditional logic in Python for historical conversions
     query = """
@@ -115,18 +118,17 @@ def get_investment_data():
     """
     df_raw = pd.read_sql_query(query, engine)
     
-    def calculate_cost_aud(row):
-        rate = row['Exchange_Rate']
-        # Logic: If IND and rate is 1.0/None, it's an unconverted INR value. Apply 0.018 fallback.
-        if row['Country'] == 'IND' and (pd.isna(rate) or rate == 1.0):
-            return row['Purchase_Value'] * 0.018
-        return row['Purchase_Value'] * (rate if not pd.isna(rate) else 1.0)
-
-    df_raw['Total_Cost_AUD'] = df_raw.apply(calculate_cost_aud, axis=1)
+    df_raw['Total_Cost_AUD'] = df_raw.apply(
+        lambda row: calculate_cost_aud(
+            row['Purchase_Value'], row['Country'], row['Exchange_Rate'], fx_rates
+        ),
+        axis=1,
+    )
 
     # Re-aggregate to the format expected by the UI
     summary = df_raw.groupby(['Ticker', 'Country']).agg(
-        Units=('Units', 'sum'), Total_Cost_AUD=('Total_Cost_AUD', 'sum'),
+        Units=('Units', 'sum'),
+        Total_Cost_AUD=('Total_Cost_AUD', lambda values: values.sum(min_count=1)),
         Live_Price=('Live_Price', 'max'), Oldest_Purchase=('Purchase_Date', 'min'),
         Newest_Purchase=('Purchase_Date', 'max')
     ).reset_index()
@@ -144,8 +146,9 @@ def get_latest_super_balance():
         """
         df = pd.read_sql_query(query, engine)
         return df['Total_Super'].iloc[0] if not df.empty and df['Total_Super'].iloc[0] is not None else 0.0
-    except:
-        return 0.0
+    except Exception as exc:
+        st.error(f"Unable to load superannuation balance: {exc}")
+        return None
 
 def get_total_liabilities():
     """Fetches the sum of all liability balances."""
@@ -155,9 +158,9 @@ def get_total_liabilities():
         query = 'SELECT SUM("balance") as "Total_Liabilities" FROM "Liabilities"'
         df = pd.read_sql_query(query, engine)
         return df['Total_Liabilities'].iloc[0] if not df.empty and df['Total_Liabilities'].iloc[0] is not None else 0.0
-    except Exception:
-        # This will happen if the table doesn't exist yet, which is fine.
-        return 0.0
+    except Exception as exc:
+        st.error(f"Unable to load liabilities: {exc}")
+        return None
 
 # --- 5. PLOTTING & DISPLAY FUNCTIONS ---
 
@@ -196,22 +199,21 @@ def plot_ticker_performance(ticker, country):
     fig.update_layout(title=f"Performance Journey: {ticker}", template="plotly_white", hovermode="x unified")
     return fig
 
-def show_performance_summary(df):
+def show_performance_summary(df, fx_rates):
     """Displays the regional subtotal and net worth table."""
     st.subheader("🏢 Regional Performance Summary (in AUD)")
-    updater = PortfolioUpdater()
-    rates = updater.get_live_exchange_rates()
-    
-    # Ensure IND rate is handled (approx fallback if updater missing it)
-    if 'IND' not in rates:
-        rates['IND'] = 0.018 # 1 INR ≈ 0.018 AUD
-
     # Calculate current values
-    df['Rate'] = df['Country'].map(rates).fillna(1.0)
+    df['Rate'] = df['Country'].map(fx_rates)
+    if df['Rate'].isna().any():
+        st.error("Unable to calculate portfolio value: an AUD exchange rate is unavailable.")
+        st.stop()
     df['Cost_AUD'] = df['Total_Cost_AUD'] 
     df['Value_AUD'] = (df['Units'] * df['Live_Price']) * df['Rate']
     df['Profit_AUD'] = df['Value_AUD'] - df['Cost_AUD']
-    df['Return_Pct'] = (df['Profit_AUD'] / df['Cost_AUD']) * 100
+    df['Return_Pct'] = df.apply(
+        lambda row: calculate_return_percentage(row['Value_AUD'], row['Cost_AUD']),
+        axis=1,
+    )
     
     # 1. Base regional aggregation with consistent column names
     investment_regional_summary = df.groupby('Country').agg(
@@ -241,29 +243,35 @@ def show_performance_summary(df):
     
     # 5. Add Superannuation
     latest_super = get_latest_super_balance()
-    summary_rows_list.append(pd.DataFrame([['SUPERANNUATION', latest_super, latest_super]], 
-                                     columns=['Region', 'Total Asset Value', 'Total Cost']))
+    if latest_super is not None:
+        summary_rows_list.append(pd.DataFrame([['SUPERANNUATION', latest_super, latest_super]],
+                                         columns=['Region', 'Total Asset Value', 'Total Cost']))
     
     # 6. Add Liabilities (as a negative value)
     total_liabilities = get_total_liabilities()
-    summary_rows_list.append(pd.DataFrame([['LIABILITIES (Loans/Mortgage)', -total_liabilities, 0]],
-                                     columns=['Region', 'Total Asset Value', 'Total Cost']))
+    if total_liabilities is not None:
+        summary_rows_list.append(pd.DataFrame([['LIABILITIES (Loans/Mortgage)', -total_liabilities, 0]],
+                                         columns=['Region', 'Total Asset Value', 'Total Cost']))
 
     display_summary = pd.concat(summary_rows_list, ignore_index=True)
 
     # 7. Calculate Grand Total Net Worth
-    total_net_worth_value = df['Value_AUD'].sum() + latest_super - total_liabilities
-    total_net_worth_cost = df['Cost_AUD'].sum() + latest_super
-    
-    total_net_worth_row = pd.DataFrame([['TOTAL NET WORTH', total_net_worth_value, total_net_worth_cost]], 
-                                       columns=['Region', 'Total Asset Value', 'Total Cost'])
-    display_summary = pd.concat([display_summary, total_net_worth_row], ignore_index=True)
+    if latest_super is None or total_liabilities is None:
+        st.warning("Net worth total is unavailable until superannuation and liabilities data load successfully.")
+    else:
+        total_net_worth_value = df['Value_AUD'].sum() + latest_super - total_liabilities
+        total_net_worth_cost = df['Cost_AUD'].sum() + latest_super
+
+        total_net_worth_row = pd.DataFrame([['TOTAL NET WORTH', total_net_worth_value, total_net_worth_cost]],
+                                           columns=['Region', 'Total Asset Value', 'Total Cost'])
+        display_summary = pd.concat([display_summary, total_net_worth_row], ignore_index=True)
 
     # Calculate returns for all rows in display_summary
     display_summary['Total Return ($)'] = display_summary['Total Asset Value'] - display_summary['Total Cost']
-    # Avoid division by zero for Total Cost
-    display_summary['Total Return (%)'] = (display_summary['Total Return ($)'] / display_summary['Total Cost'].replace(0, pd.NA)) * 100
-    display_summary['Total Return (%)'] = display_summary['Total Return (%)'].fillna(0) # Fill NA with 0 for cases where Total Cost is 0 (e.g., new super)
+    display_summary['Total Return (%)'] = display_summary.apply(
+        lambda row: calculate_return_percentage(row['Total Asset Value'], row['Total Cost']),
+        axis=1,
+    )
 
 
     st.table(display_summary.style.format({
@@ -292,12 +300,13 @@ st.title("💰 Net Worth & Portfolio Analytics")
 tab_overview, tab_analytics, tab_alerts = st.tabs(["📊 Portfolio Overview", "📈 Ticker Performance Journey", "🔔 Price Alerts"])
 
 # Data Preparation
-df_raw = get_investment_data()
+fx_rates = PortfolioUpdater().get_live_exchange_rates()
+df_raw = get_investment_data(fx_rates)
 
 if not df_raw.empty:
     # --- TAB 1: PORTFOLIO OVERVIEW ---
     with tab_overview:
-        df = show_performance_summary(df_raw)
+        df = show_performance_summary(df_raw, fx_rates)
         
         # Years Holding Period Calculation
         today = datetime.now()
@@ -310,7 +319,11 @@ if not df_raw.empty:
 
         st.subheader("📊 Consolidated Portfolio Analytics")
         st.dataframe(
-            df.style.map(lambda x: f'color: {"#d62728" if x < 0 else "#2ca02c"}; font-weight: bold;', subset=['Profit_AUD', 'Return_Pct']),
+            df.style.map(
+                lambda x: f'color: {"#d62728" if x < 0 else "#2ca02c"}; font-weight: bold;'
+                if pd.notna(x) else '',
+                subset=['Profit_AUD', 'Return_Pct'],
+            ),
             column_config={
                 "Units": st.column_config.NumberColumn("Units", format="%.0f"),
                 "Live_Price": st.column_config.NumberColumn("Live Price", format="$%.2f"),

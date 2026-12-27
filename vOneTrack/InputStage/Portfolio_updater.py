@@ -31,7 +31,9 @@ class PortfolioUpdater:
             # Suffix logic: .AX for Aus, none for US
             yahoo_sym = f"{ticker}.AX" if country == "AUS" else (f"{ticker}.BO" if country == "IND" else ticker)
             symbols.append(yahoo_sym)
-            ticker_to_yahoo[ticker] = yahoo_sym
+            ticker_to_yahoo[(ticker, country)] = yahoo_sym
+
+        exchange_rates = self.get_live_exchange_rates()
 
         try:
             # Download data (fetching 5 days ensures a price even on weekends)
@@ -50,18 +52,40 @@ class PortfolioUpdater:
         # 3. Update Database
         with self._get_connection() as conn:
             with conn.cursor() as cursor:
-                for ticker, yahoo_sym in ticker_to_yahoo.items():
+                for (ticker, country), yahoo_sym in ticker_to_yahoo.items():
                     current_price = prices.get(yahoo_sym)
                     
                     if current_price and not pd.isna(current_price):
+                        fallback_rate = exchange_rates.get(country)
+                        if fallback_rate is None:
+                            raise ValueError(f"No AUD exchange rate is available for {country}.")
                         cursor.execute("""
-                            UPDATE "Investment" 
-                            SET "Live_Price" = %s, 
-                                "Live_Value" = (%s * "Units" * COALESCE("Exchange_Rate", 1.0)),
-                                "Capital_Gain_Value" = (%s * "Units" * COALESCE("Exchange_Rate", 1.0)) - "Purchase_Value",
-                                "Capital_Gain_Percent" = (((%s * "Units" * COALESCE("Exchange_Rate", 1.0)) - "Purchase_Value") / NULLIF("Purchase_Value", 0)) * 100
-                            WHERE "Ticker" = %s AND "Remain_Balance" > 0
-                        """, (float(current_price), float(current_price), float(current_price), float(current_price), ticker))
+                            UPDATE "Investment"
+                            SET "Live_Price" = %s,
+                                "Live_Value" = (%s * "Units" * COALESCE(
+                                    NULLIF("Exchange_Rate", CASE WHEN "Country" = 'IND' THEN 1.0 ELSE 0.0 END),
+                                    %s
+                                )),
+                                "Capital_Gain_Value" = (
+                                    %s * "Units" * COALESCE(
+                                        NULLIF("Exchange_Rate", CASE WHEN "Country" = 'IND' THEN 1.0 ELSE 0.0 END),
+                                        %s
+                                    )
+                                ) - ("Purchase_Value" * COALESCE(
+                                    NULLIF("Exchange_Rate", CASE WHEN "Country" = 'IND' THEN 1.0 ELSE 0.0 END),
+                                    %s
+                                )),
+                                "Capital_Gain_Percent" = (
+                                    ((%s * "Units") - "Purchase_Value") /
+                                    NULLIF("Purchase_Value", 0)
+                                ) * 100
+                            WHERE "Ticker" = %s AND "Country" = %s AND "Remain_Balance" > 0
+                        """, (
+                            float(current_price),
+                            float(current_price), fallback_rate,
+                            float(current_price), fallback_rate, fallback_rate,
+                            float(current_price), ticker, country,
+                        ))
             conn.commit()
 
 

@@ -18,6 +18,7 @@ check_auth()
 logout()
 from utils import show_sync_status
 from Portfolio_updater import PortfolioUpdater
+from portfolio_metrics import calculate_cagr, calculate_cost_aud, calculate_return_percentage
 
 # --- 2. CONFIGURATION ---
 
@@ -38,13 +39,13 @@ def get_consolidated_etf_data():
     SELECT 
         "Ticker", 
         "Country", 
-        SUM("Units") as "Units", 
-        SUM("Purchase_Value") as "Total_Cost_AUD",
-        MAX("Live_Price") as "Live_Price",
-        MIN("Purchase_Date") as "First_Buy_Date"
+        "Units",
+        "Purchase_Value",
+        "Exchange_Rate",
+        "Live_Price",
+        "Purchase_Date" as "First_Buy_Date"
     FROM "Investment" 
     WHERE "Investment_Type" = 'ETF'
-    GROUP BY "Ticker", "Country"
     """
     df = pd.read_sql_query(query, engine)
     return df
@@ -66,7 +67,7 @@ def get_detailed_etf_rows():
     engine = get_engine()
     query = """
     SELECT "Ticker", "Country", "Purchase_Date", 
-           "Units", "Purchase_Price", "Purchase_Value" as "Cost_AUD", 
+           "Units", "Purchase_Price", "Purchase_Value", "Exchange_Rate",
            "Live_Price", "Account_Platform"
     FROM "Investment" 
     WHERE "Investment_Type" = 'ETF'
@@ -89,27 +90,49 @@ st.caption("Consolidated Performance Metrics with Live AUD Conversion")
 
 # --- 5. EXECUTION & MATH ---
 df_raw = get_consolidated_etf_data()
+updater = PortfolioUpdater()
+rates = updater.get_live_exchange_rates()
 
 if not df_raw.empty:
-    updater = PortfolioUpdater()
-    rates = updater.get_live_exchange_rates()
+    df_raw['Cost_AUD'] = df_raw.apply(
+        lambda row: calculate_cost_aud(
+            row['Purchase_Value'], row['Country'], row['Exchange_Rate'], rates
+        ),
+        axis=1,
+    )
+    df_raw = df_raw.groupby(['Ticker', 'Country']).agg(
+        Units=('Units', 'sum'),
+        Total_Cost_AUD=('Cost_AUD', lambda values: values.sum(min_count=1)),
+        Live_Price=('Live_Price', 'max'),
+        First_Buy_Date=('First_Buy_Date', 'min'),
+    ).reset_index()
     
     # --- AUD CONVERSION ENGINE ---
-    df_raw['Rate'] = df_raw['Country'].map(rates).fillna(1.0)
+    df_raw['Rate'] = df_raw['Country'].map(rates)
+    if df_raw['Rate'].isna().any():
+        st.error("Unable to calculate ETF values: an AUD exchange rate is unavailable.")
+        st.stop()
     
     # Value = (Units * Local_Price * FX_Rate)
     df_raw['Current Value AUD'] = (df_raw['Units'] * df_raw['Live_Price']) * df_raw['Rate']
     
     # Profit = Value_AUD - Cost_AUD (DB stores cost in AUD)
     df_raw['Total Return ($)'] = df_raw['Current Value AUD'] - df_raw['Total_Cost_AUD']
-    df_raw['Total Return (%)'] = (df_raw['Total Return ($)'] / df_raw['Total_Cost_AUD']) * 100
-    df_raw['Avg Price (Local)'] = df_raw['Total_Cost_AUD'] / df_raw['Units'] # Note: This is an AUD cost per local unit
+    df_raw['Total Return (%)'] = df_raw.apply(
+        lambda row: calculate_return_percentage(row['Current Value AUD'], row['Total_Cost_AUD']),
+        axis=1,
+    )
     
     # Growth Calculation
     today = datetime.now()
     df_raw['First_Buy_P'] = pd.to_datetime(df_raw['First_Buy_Date'], dayfirst=True, format='mixed', errors='coerce')
     df_raw['Years_Held'] = (today - df_raw['First_Buy_P']).dt.days / 365.25
-    df_raw['Est. Return/Year (%)'] = (((df_raw['Current Value AUD'] / df_raw['Total_Cost_AUD']) ** (1 / df_raw['Years_Held'])) - 1) * 100
+    df_raw['Est. Return/Year (%)'] = df_raw.apply(
+        lambda row: calculate_cagr(
+            row['Current Value AUD'], row['Total_Cost_AUD'], row['Years_Held']
+        ),
+        axis=1,
+    )
 
     df = fetch_sparklines(df_raw)
 
@@ -119,9 +142,18 @@ if not df_raw.empty:
     
     total_prof = df['Total Return ($)'].sum()
     total_cost = df['Total_Cost_AUD'].sum()
-    m2.metric("Total ETF Profit (AUD)", f"${total_prof:,.2f}", 
-              delta=f"{(total_prof / total_cost * 100):.2f}%")
-    m3.metric("Avg Portfolio Growth (CAGR)", f"{df['Est. Return/Year (%)'].mean():.2f}%")
+    total_return_pct = calculate_return_percentage(total_cost + total_prof, total_cost)
+    m2.metric(
+        "Total ETF Profit (AUD)",
+        f"${total_prof:,.2f}",
+        delta=f"{total_return_pct:.2f}%" if total_return_pct is not None else "N/A",
+    )
+    avg_cagr = df['Est. Return/Year (%)'].mean()
+    m3.metric(
+        "Approx. Annualized Return",
+        f"{avg_cagr:.2f}%" if pd.notna(avg_cagr) else "N/A",
+    )
+    st.caption("Annualized estimates use each ticker's earliest purchase date and total cost basis.")
     
     st.divider()
 
@@ -132,14 +164,14 @@ if not df_raw.empty:
         column_config={
             "Units": st.column_config.NumberColumn("Units", format="%.0f"),
             "7D Trend": st.column_config.LineChartColumn("7D History", width="medium"),
-            "Live_Price": st.column_config.NumberColumn("Price (Local)", format="$%.2f"),
+            "Live_Price": st.column_config.NumberColumn("Local Price", format="$%.2f"),
             "Current Value AUD": st.column_config.NumberColumn("Market Value (AUD)", format="$%.2f"),
             "Total Return ($)": st.column_config.NumberColumn("Profit (AUD)", format="$%.2f"),
             "Total Return (%)": st.column_config.NumberColumn("Return %", format="%.2f%%"),
-            "Est. Return/Year (%)": st.column_config.NumberColumn("CAGR", format="%.2f%%"),
+            "Est. Return/Year (%)": st.column_config.NumberColumn("Annualized Return (approx.)", format="%.2f%%"),
         },
         column_order=(
-            "Ticker", "7D Trend", "Units", "Live_Price", "Current Value AUD",  
+            "Ticker", "Country", "7D Trend", "Units", "Live_Price", "Current Value AUD",
             "Total Return ($)", "Total Return (%)", "Est. Return/Year (%)"
         ),
         hide_index=True, width='stretch'
@@ -151,11 +183,23 @@ if not df_raw.empty:
     df_details = get_detailed_etf_rows()
     
     if not df_details.empty:
+        df_details['Cost_AUD'] = df_details.apply(
+            lambda row: calculate_cost_aud(
+                row['Purchase_Value'], row['Country'], row['Exchange_Rate'], rates
+            ),
+            axis=1,
+        )
         # Apply FX to details as well
-        df_details['Rate'] = df_details['Country'].map(rates).fillna(1.0)
+        df_details['Rate'] = df_details['Country'].map(rates)
+        if df_details['Rate'].isna().any():
+            st.error("Unable to calculate ETF transaction values: an AUD exchange rate is unavailable.")
+            st.stop()
         df_details['Value_AUD'] = (df_details['Units'] * df_details['Live_Price']) * df_details['Rate']
         df_details['Profit_AUD'] = df_details['Value_AUD'] - df_details['Cost_AUD']
-        df_details['Growth_%'] = (df_details['Profit_AUD'] / df_details['Cost_AUD']) * 100
+        df_details['Growth_%'] = df_details.apply(
+            lambda row: calculate_return_percentage(row['Value_AUD'], row['Cost_AUD']),
+            axis=1,
+        )
 
         st.dataframe(
             df_details.style.map(color_metric, subset=['Profit_AUD', 'Growth_%']),

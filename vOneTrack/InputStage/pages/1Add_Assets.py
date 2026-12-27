@@ -8,7 +8,7 @@ from datetime import datetime, date
 from sqlalchemy import create_engine
 import urllib.parse
 import re
-from auth import display_logout
+from auth import check_auth, display_logout
 
 #Scope for the GmailService
 default_scope = ['https://www.googleapis.com/auth/gmail.readonly']
@@ -156,8 +156,9 @@ def get_super_history():
     engine = get_engine()
     try:
         df = pd.read_sql_query('SELECT * FROM "Super_Tracking" ORDER BY "recorded_date" ASC', engine)
-    except:
-        df = pd.DataFrame()
+    except Exception as exc:
+        st.error(f"Unable to load superannuation history: {exc}")
+        return None
     return df
 
 def clean_currency_string(value):
@@ -178,7 +179,16 @@ def map_cmc_csv(df):
     mapped_rows = []
     
     for _, row in df.iterrows():
-        # ... (your existing Ticker/Country/Currency logic) ...
+        ticker = str(row['AsxCode']).strip().upper()
+        if ':US' in ticker:
+            ticker = ticker.split(':', 1)[0]
+            country = "USA"
+        elif ':AU' in ticker or ticker.endswith('.AX'):
+            ticker = ticker.replace('.AX', '').strip()
+            country = "AUS"
+        else:
+            country = "AUS" if len(ticker) <= 4 else "USA"
+        currency = "AUD" if country == "AUS" else ("USD" if country == "USA" else "INR")
 
         mapped_entry = {
             "Ticker": ticker,
@@ -233,6 +243,7 @@ def map_Vanguard_csv(df):
         
     return pd.DataFrame(mapped_rows)
 
+check_auth()
 init_db_sequences()
 
 # --- 3. UI CONFIGURATION ---
@@ -355,13 +366,21 @@ with tab_super:
     
     # Header Metrics
     m1, m2 = st.columns(2)
-    latest_combined_super_balance=super_data.sort_values('recorded_date').drop_duplicates('super_name', keep='last')['value_aud'].sum()
-    latest_val = latest_combined_super_balance if not super_data.empty else 0
-    m1.metric("🏦 Current Super Balance", f"${latest_val:,.2f}")
-    if len(super_data) > 1:
-        prev_val = super_data['value_aud'].iloc[-2]
-        change = latest_val - prev_val
-        m2.metric("📈 Last Growth Step", f"${change:,.2f}", delta=f"${change:,.2f}")
+    if super_data is None:
+        latest_val = None
+        m1.metric("🏦 Current Super Balance", "Unavailable")
+    else:
+        latest_combined_super_balance = (
+            super_data.sort_values('recorded_date')
+            .drop_duplicates('super_name', keep='last')['value_aud']
+            .sum()
+        )
+        latest_val = latest_combined_super_balance if not super_data.empty else 0
+        m1.metric("🏦 Current Super Balance", f"${latest_val:,.2f}")
+        if len(super_data) > 1:
+            prev_val = super_data['value_aud'].iloc[-2]
+            change = latest_val - prev_val
+            m2.metric("📈 Last Growth Step", f"${change:,.2f}", delta=f"${change:,.2f}")
 
     st.subheader("📝 Log New Balance Check")
     dropdown_options = ["BRIGHTER SUPER", "PLUM SUPER"]
@@ -381,7 +400,7 @@ with tab_super:
                     st.toast("Balance recorded!")
                     st.rerun()
 
-    if not super_data.empty:
+    if super_data is not None and not super_data.empty:
         st.divider()
         st.subheader("📊 Visual Growth Trend")
         # Ensure proper types for plotting

@@ -155,8 +155,8 @@ with m_col2:
         forecast_df = pd.read_sql_query('SELECT ("Units" * "Annual_Dividend") as "Annual_Income" FROM "Investment" WHERE "Annual_Dividend" > 0 AND "Units" > 0', engine)
         total_forecast = forecast_df['Annual_Income'].sum() if not forecast_df.empty else 0.0
         st.metric(label="🔮 Est. Forward Income (Next 12m)", value=f"${total_forecast:,.2f}")
-    except:
-        st.metric(label="🔮 Est. Forward Income", value="Sync Required")
+    except Exception as exc:
+        st.error(f"Unable to load forward dividend income: {exc}")
 
 # --- 6. ANNOUNCEMENTS TABLE ---
 st.subheader("📢 Current Yields & Announcements")
@@ -165,8 +165,8 @@ try:
     # Postgres TO_TIMESTAMP for unix epoch
     yield_df = pd.read_sql_query('SELECT "Ticker", "Dividend_Yield" as "Yield %", "Annual_Dividend" as "Div/Share", TO_TIMESTAMP("Last_Ex_Date")::date as "Last Ex-Date" FROM "Investment" WHERE "Annual_Dividend" > 0', engine)
     st.dataframe(yield_df, width='stretch', hide_index=True)
-except:
-    st.info("No announcement data found. Run 'Update Yields' to fetch.")
+except Exception as exc:
+    st.error(f"Unable to load yield and announcement data: {exc}")
 
 # --- 7. ANALYTICS SECTION ---
 st.divider()

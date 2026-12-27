@@ -11,7 +11,7 @@ parent_dir = os.path.dirname(current_dir)
 if parent_dir not in sys.path:
     sys.path.append(parent_dir)
 
-from auth import display_logout
+from auth import check_auth, display_logout
 # --- 1. DATABASE SETUP & UTILITIES ---
 
 def get_engine():
@@ -248,13 +248,14 @@ def get_property_cashflow_summary(df_liabilities):
             total_expenses = annual_op_expenses + annual_interest
             net_cashflow = annual_income - total_expenses
             cashflow_data.append({'Property': prop['name'], 'Annual Income': annual_income, 'Annual Expenses': total_expenses, 'Net Cash Flow': net_cashflow})
-        except Exception:
-            continue # Skip property if there's an error
+        except Exception as exc:
+            st.warning(f"Unable to calculate cash flow for {prop['name']}: {exc}")
     
     return pd.DataFrame(cashflow_data)
 # --- 2. UI & PAGE LOGIC ---
 
 st.set_page_config(page_title="Liability Tracker", layout="wide", page_icon="🏦")
+check_auth()
 display_logout() # Assumes main_app.py has already handled authentication
 st.title("🏦 Liability & Loan Console")
 
@@ -263,7 +264,8 @@ init_liabilities_table()
 # Fetch data once at the top for all tabs to use
 try:
     df_liabilities = pd.read_sql('SELECT * FROM "Liabilities" ORDER BY name', get_engine())
-except Exception:
+except Exception as exc:
+    st.error(f"Unable to load liabilities: {exc}")
     df_liabilities = pd.DataFrame() # Initialize empty dataframe on error
 
 tab_dashboard, tab_manage, tab_cashflow = st.tabs(["📊 Dashboard", "📝 Manage Loans", "💸 Property Cash Flow"])

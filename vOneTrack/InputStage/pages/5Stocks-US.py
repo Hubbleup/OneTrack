@@ -18,6 +18,7 @@ check_auth()
 logout()
 from utils import show_sync_status
 from Portfolio_updater import PortfolioUpdater
+from portfolio_metrics import calculate_cagr, calculate_cost_aud, calculate_return_percentage
 
 # --- 2. CONFIGURATION ---
 
@@ -35,12 +36,10 @@ def get_engine():
 def get_us_stock_data():
     engine = get_engine()
     query = """
-    SELECT "Ticker", 'USA' as "Country",
-           SUM("Units") as "Units", SUM("Purchase_Value") as "Total_Cost_AUD",
-           MAX("Live_Price") as "Live_Price", MIN("Purchase_Date") as "First_Buy_Date"
+    SELECT "Ticker", 'USA' as "Country", "Units", "Purchase_Value",
+           "Exchange_Rate", "Live_Price", "Purchase_Date" as "First_Buy_Date"
     FROM "Investment" 
     WHERE "Country" = 'USA' AND "Investment_Type" <> 'ETF'
-    GROUP BY "Ticker"
     """
     df = pd.read_sql_query(query, engine)
     return df
@@ -67,7 +66,7 @@ def get_detailed_us_stock_rows():
     # Filters for US stocks that are NOT ETFs
     query = """
     SELECT "Ticker", "Purchase_Date", "Units", 
-           "Purchase_Price", "Purchase_Value" as "Cost_AUD", 
+           "Purchase_Price", "Purchase_Value", "Exchange_Rate",
            "Live_Price", "Account_Platform"
     FROM "Investment" 
     WHERE "Country" = 'USA' AND "Investment_Type" <> 'ETF'
@@ -85,24 +84,47 @@ st.caption("Individual US Holdings with Live AUD Conversion")
 
 # --- 5. EXECUTION & MATH ENGINE ---
 df_raw = get_us_stock_data()
+updater = PortfolioUpdater()
+rates = updater.get_live_exchange_rates()
+usd_aud_rate = rates.get('USA')
 
 if not df_raw.empty:
-    updater = PortfolioUpdater()
-    rates = updater.get_live_exchange_rates()
-    usd_aud_rate = rates.get('USA', 1.54)
+    df_raw['Cost_AUD'] = df_raw.apply(
+        lambda row: calculate_cost_aud(
+            row['Purchase_Value'], row['Country'], row['Exchange_Rate'], rates
+        ),
+        axis=1,
+    )
+    df_raw = df_raw.groupby('Ticker').agg(
+        Units=('Units', 'sum'),
+        Total_Cost_AUD=('Cost_AUD', lambda values: values.sum(min_count=1)),
+        Live_Price=('Live_Price', 'max'),
+        First_Buy_Date=('First_Buy_Date', 'min'),
+    ).reset_index()
+    if usd_aud_rate is None:
+        st.error("Unable to calculate US holdings: the USD-to-AUD rate is unavailable.")
+        st.stop()
     
     # Value = (Units * USD_Price * USD_AUD_Rate)
     df_raw['Current Value AUD'] = (df_raw['Units'] * df_raw['Live_Price']) * usd_aud_rate
     
     # Profit = Value_AUD - Cost_AUD (DB stores cost in AUD)
     df_raw['Total Return AUD ($)'] = df_raw['Current Value AUD'] - df_raw['Total_Cost_AUD']
-    df_raw['Total Return (%)'] = (df_raw['Total Return AUD ($)'] / df_raw['Total_Cost_AUD']) * 100
+    df_raw['Total Return (%)'] = df_raw.apply(
+        lambda row: calculate_return_percentage(row['Current Value AUD'], row['Total_Cost_AUD']),
+        axis=1,
+    )
     
     # CAGR Logic
     today = datetime.now()
     df_raw['First_Buy_P'] = pd.to_datetime(df_raw['First_Buy_Date'], dayfirst=True, format='mixed', errors='coerce')
     df_raw['Years_Held'] = (today - df_raw['First_Buy_P']).dt.days / 365.25
-    df_raw['Est. Return/Year (%)'] = (((df_raw['Current Value AUD'] / df_raw['Total_Cost_AUD']) ** (1 / df_raw['Years_Held'])) - 1) * 100
+    df_raw['Est. Return/Year (%)'] = df_raw.apply(
+        lambda row: calculate_cagr(
+            row['Current Value AUD'], row['Total_Cost_AUD'], row['Years_Held']
+        ),
+        axis=1,
+    )
 
     df = fetch_us_sparklines(df_raw)
 
@@ -115,10 +137,16 @@ if not df_raw.empty:
     
     m1.metric("Total US Value (AUD)", f"${total_val_aud:,.2f}")
     
-    overall_ret_pct = (total_profit_aud / total_cost_aud * 100) if total_cost_aud > 0 else 0
-    m2.metric("Total US Profit (AUD)", f"${total_profit_aud:,.2f}", delta=f"{overall_ret_pct:.2f}%")
+    overall_ret_pct = calculate_return_percentage(total_val_aud, total_cost_aud)
+    m2.metric(
+        "Total US Profit (AUD)",
+        f"${total_profit_aud:,.2f}",
+        delta=f"{overall_ret_pct:.2f}%" if overall_ret_pct is not None else "N/A",
+    )
     
-    m3.metric("Avg Annual Growth (CAGR)", f"{df['Est. Return/Year (%)'].mean():.2f}%")
+    avg_cagr = df['Est. Return/Year (%)'].mean()
+    m3.metric("Approx. Annualized Return", f"{avg_cagr:.2f}%" if pd.notna(avg_cagr) else "N/A")
+    st.caption("Annualized estimates use each ticker's earliest purchase date and total cost basis.")
     st.divider()
 
     # --- DATA TABLE ---
@@ -131,7 +159,7 @@ if not df_raw.empty:
             "Current Value AUD": st.column_config.NumberColumn("Value (AUD)", format="$%.2f"),
             "Total Return AUD ($)": st.column_config.NumberColumn("Profit (AUD)", format="$%.2f"),
             "Total Return (%)": st.column_config.NumberColumn("Return %", format="%.2f%%"),
-            "Est. Return/Year (%)": st.column_config.NumberColumn("CAGR", format="%.2f%%"),
+            "Est. Return/Year (%)": st.column_config.NumberColumn("Annualized Return (approx.)", format="%.2f%%"),
         },
         column_order=(
             "Ticker", "7D Trend", "Units", "Live_Price", 
@@ -148,10 +176,22 @@ st.subheader("📄 Detailed US Transaction History")
 df_details = get_detailed_us_stock_rows()
 
 if not df_details.empty:
+    if usd_aud_rate is None:
+        st.error("Unable to calculate US transaction values: the USD-to-AUD rate is unavailable.")
+        st.stop()
+    df_details['Cost_AUD'] = df_details.apply(
+        lambda row: calculate_cost_aud(
+            row['Purchase_Value'], 'USA', row['Exchange_Rate'], rates
+        ),
+        axis=1,
+    )
     # Use the same FX rate from your summary logic
     df_details['Value_AUD'] = (df_details['Units'] * df_details['Live_Price']) * usd_aud_rate
     df_details['Profit_AUD'] = df_details['Value_AUD'] - df_details['Cost_AUD']
-    df_details['Growth_%'] = (df_details['Profit_AUD'] / df_details['Cost_AUD']) * 100
+    df_details['Growth_%'] = df_details.apply(
+        lambda row: calculate_return_percentage(row['Value_AUD'], row['Cost_AUD']),
+        axis=1,
+    )
 
     st.dataframe(
         df_details.style.map(color_metric, subset=['Profit_AUD', 'Growth_%']),
