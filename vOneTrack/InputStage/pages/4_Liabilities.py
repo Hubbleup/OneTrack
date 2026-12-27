@@ -12,6 +12,7 @@ if parent_dir not in sys.path:
     sys.path.append(parent_dir)
 
 from auth import check_auth, display_logout
+from liability_amortization import calculate_amortization, get_payoff_periods
 # --- 1. DATABASE SETUP & UTILITIES ---
 
 def get_engine():
@@ -158,50 +159,6 @@ def save_property_transaction(details):
     except Exception as e:
         st.error(f"Error saving transaction: {e}")
         return False
-
-def calculate_amortization(principal, annual_rate, term_months, frequency, regular_payment, extra_payment=0, offset_balance=0):
-    """Calculates loan amortization schedule."""
-    if frequency == 'Monthly':
-        periods_per_year = 12
-        total_periods = term_months
-    else: # Fortnightly
-        periods_per_year = 26
-        # Approximate fortnightly periods from total months
-        total_periods = int(term_months * (26 / 12))
-
-    rate_per_period = (annual_rate / 100) / periods_per_year
-    # Directly use the provided regular_payment and extra_payment.
-    # This makes the function's purpose clearer, as it simulates a scenario
-    # based on known payment amounts rather than recalculating them.
-    total_payment_per_period = (regular_payment or 0) + (extra_payment or 0)
-
-    schedule = []
-    # The core of the offset calculation: reduce the principal for interest calculation
-    remaining_balance = principal - offset_balance
-    period = 0
-    # Safety break: max 50 years of periods
-    while remaining_balance > 0 and period < (50 * periods_per_year):
-        period += 1
-        interest_paid = remaining_balance * rate_per_period
-        
-        # Ensure payment doesn't exceed what's owed
-        payment_this_period = min(total_payment_per_period, remaining_balance + interest_paid)
-        
-        principal_paid = payment_this_period - interest_paid
-        remaining_balance -= principal_paid
-        
-        # Final adjustment to prevent negative balance due to floating point math
-        if remaining_balance < 0:
-            principal_paid += remaining_balance # Add the negative remainder
-            remaining_balance = 0
-
-        schedule.append({
-            'Period': period,
-            'Principal Paid': principal_paid,
-            'Interest Paid': interest_paid,
-            'Remaining Balance': remaining_balance
-        })
-    return pd.DataFrame(schedule)
 
 def annualize_transactions(df):
     """Calculates the annualized amount for each transaction based on its frequency."""
@@ -359,8 +316,23 @@ with tab_dashboard:
                 fig.update_layout(title=f"Loan Payoff Journey for {selected_loan_name}", xaxis_title="Repayment Periods", yaxis_title="Remaining Balance ($)", template="plotly_white")
                 st.plotly_chart(fig, use_container_width=True)
 
-                st.metric(label="Original Payoff Time", value=f"{len(original_schedule)} periods")
-                st.metric(label="Accelerated Payoff Time", value=f"{len(accelerated_schedule)} periods", delta=f"{len(original_schedule) - len(accelerated_schedule)} periods saved")
+                original_periods = get_payoff_periods(original_schedule)
+                accelerated_periods = get_payoff_periods(accelerated_schedule)
+                original_time = (
+                    f"{original_periods} periods" if original_periods is not None
+                    else "Not paid off in projection" if not original_schedule.empty
+                    else "No projection"
+                )
+                accelerated_time = (
+                    f"{accelerated_periods} periods" if accelerated_periods is not None
+                    else "Not paid off in projection" if not accelerated_schedule.empty
+                    else "No projection"
+                )
+                st.metric(label="Original Payoff Time", value=original_time)
+                if original_periods is not None and accelerated_periods is not None:
+                    st.metric(label="Accelerated Payoff Time", value=accelerated_time, delta=f"{original_periods - accelerated_periods} periods saved")
+                else:
+                    st.metric(label="Accelerated Payoff Time", value=accelerated_time)
         else:
             st.info("No loans with complete data available for prediction.")
 

@@ -6,6 +6,7 @@ import re
 from datetime import datetime
 import io
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
 from pdf2image import convert_from_bytes
 import plotly.express as px
 import pytesseract
@@ -20,6 +21,8 @@ if parent_dir not in sys.path:
     sys.path.append(parent_dir)
 
 from auth import check_auth, display_logout
+from expense_dates import apply_statement_year, parse_expense_date
+from credit_tracking import CREDIT_TYPES, save_reviewed_credits, statement_id
 
 # --- 1. DATABASE SETUP & UTILITIES ---
 
@@ -62,6 +65,19 @@ def init_db_tables():
                 "amount" REAL NOT NULL,
                 "description" TEXT,
                 "created_at" TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """))
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS "CashCredits" (
+                id SERIAL PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                source_row INTEGER NOT NULL,
+                credit_date DATE NOT NULL,
+                description TEXT NOT NULL,
+                credit_type TEXT NOT NULL CHECK (credit_type IN ('Income', 'Refund', 'Transfer')),
+                amount REAL NOT NULL CHECK (amount > 0),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (source_id, source_row)
             );
         """))
         conn.execute(text("""
@@ -825,14 +841,14 @@ def process_uploaded_pdf(file):
     table_df = parse_pdf_tables_to_dataframe(pdf_bytes)
     if not table_df.empty:
         logger.info("Detected bank statement format from table extraction.")
-        return table_df
+        return apply_statement_year(table_df, text)
 
     if "HSBC" in text.upper():
         logger.info("HSBC statement format detected. Using text-based HSBC parser.")
         lines = [line for line in text.splitlines() if line.strip()]
         transactions = _parse_hsbc_text_statement(lines)
         if transactions:
-            return pd.DataFrame(transactions)
+            return apply_statement_year(pd.DataFrame(transactions), text)
         logger.warning("HSBC text parser found no transactions, falling back to generic parser.")
 
     statement_like = any(
@@ -844,7 +860,7 @@ def process_uploaded_pdf(file):
         logger.info("Detected bank statement format using generic statement parser.")
         df = parse_bank_statement_text(text)
         if not df.empty:
-            return df
+            return apply_statement_year(df, text)
 
     logger.info("Detected Receipt format.")
     receipt_data = extract_expense_from_pdf(file)
@@ -944,6 +960,7 @@ with tab_importer:
         with st.spinner("Reading and analyzing PDF..."):
             result = process_uploaded_pdf(uploaded_file)
             st.session_state['processed_transactions'] = result
+            st.session_state['processed_statement_id'] = statement_id(uploaded_file.getvalue())
             if result.empty:
                 st.error(f"⚠️ Parser returned empty DataFrame. Check logs for details.")
             else:
@@ -956,12 +973,39 @@ with tab_importer:
             st.warning("Could not detect any transactions in the uploaded PDF. Please try another file.")
             del st.session_state['processed_transactions']
         else:
-            # --- NEW: Display Detected Income ---
             income_df = df_processed[df_processed['Category'] == 'Income'].copy()
             if not income_df.empty:
-                st.subheader("✅ Detected Income")
-                st.caption("The following income transactions were found and will be ignored by the expense saver.")
-                st.dataframe(income_df[['Date', 'Description', 'Amount']].style.format({"Amount": "${:,.2f}"}), width='stretch', hide_index=True)
+                st.subheader("Review Detected Credits")
+                st.caption("Approve and classify each credit. Transfers and refunds are not income; bank income may also appear in dividend records.")
+                st.caption("Saving the same PDF again skips previously saved rows. Overlapping transactions from different PDFs are not automatically deduplicated.")
+                income_df['Source row'] = income_df.index
+                income_df['Date'] = income_df['Date'].apply(parse_expense_date)
+                income_df['Type'] = 'Unclassified'
+                income_df['Approve'] = False
+                reviewed_credits = st.data_editor(
+                    income_df[['Source row', 'Date', 'Description', 'Amount', 'Type', 'Approve']],
+                    column_config={
+                        "Source row": None,
+                        "Date": st.column_config.DateColumn("Date", format="DD/MM/YYYY"),
+                        "Amount": st.column_config.NumberColumn("Amount", format="$%.2f"),
+                        "Type": st.column_config.SelectboxColumn("Type", options=['Unclassified', *CREDIT_TYPES], required=True),
+                        "Approve": st.column_config.CheckboxColumn("Approve?", default=False),
+                    },
+                    disabled=['Source row'],
+                    width='stretch', hide_index=True,
+                    key=f"reviewed_credits_{st.session_state.get('processed_statement_id', 'unknown')}"
+                )
+                if st.button("Save Approved Credits", key='save_credits'):
+                    try:
+                        credit_engine = get_engine()
+                        if credit_engine is None:
+                            raise ValueError("Database connection is unavailable.")
+                        saved, skipped = save_reviewed_credits(
+                            credit_engine, st.session_state.get('processed_statement_id'), reviewed_credits
+                        )
+                        st.success(f"Saved {saved} credits; {skipped} already saved from this statement.")
+                    except (ValueError, SQLAlchemyError) as exc:
+                        st.error(f"Could not save credits: {exc}")
                 st.divider()
 
             st.subheader("Step 1: Review Detected Transactions")
@@ -974,25 +1018,14 @@ with tab_importer:
             # Auto-categorize and store in a new 'CombinedCategory' column
             expenses_df['Category'] = expenses_df['Vendor'].apply(get_category_from_vendor)
 
-            # Parse dates robustly - handle "12 Jun", "12/Jun/26", etc.
-            def parse_date(x):
-                if not isinstance(x, str):
-                    return pd.to_datetime(x)
-                # Try adding current year for "12 Jun" format
-                try:
-                    return pd.to_datetime(f"{x} {datetime.now().year}", format='%d %b %Y')
-                except:
-                    pass
-                # Try parsing if it already has a year
-                try:
-                    return pd.to_datetime(x)
-                except:
-                    pass
-                # Fallback: return NaT
-                return pd.NaT
-            
-            expenses_df['Date'] = expenses_df['Date'].apply(parse_date)
-            expenses_df['Approve'] = True
+            expenses_df['Date'] = expenses_df['Date'].apply(parse_expense_date)
+            unresolved_dates = expenses_df['Date'].isna()
+            expenses_df['Approve'] = ~unresolved_dates
+            if unresolved_dates.any():
+                st.warning(
+                    f"{int(unresolved_dates.sum())} transaction date(s) are unresolved. "
+                    "Enter a full date, including year, before approving them."
+                )
 
             # Store original for comparison
             st.session_state['original_expenses'] = expenses_df.copy()
@@ -1010,25 +1043,19 @@ with tab_importer:
 
             st.subheader("Step 2: Visualize and Save")
             approved_transactions = edited_df[edited_df['Approve']]
+            invalid_approved_dates = approved_transactions['Date'].isna().any()
             
             if approved_transactions.empty:
                 st.warning("No transactions are approved for saving.")
+            elif invalid_approved_dates:
+                st.warning("Enter a full date, including year, for every approved transaction before saving.")
             else:
                 col1, col2 = st.columns([2, 1])
                 with col1:
-                    # --- Spending Chart (now uses main category) ---
-                    # Create a summary DataFrame for the chart including income
                     expenses_summary = approved_transactions.copy()
                     expenses_summary['MainCategory'] = expenses_summary['Category'].apply(get_main_category)
                     expenses_by_cat = expenses_summary.groupby('MainCategory')['Amount ($)'].sum().reset_index()
-                    
-                    income_summary = df_processed[df_processed['Category'] == 'Income'].copy()
-                    income_summary.rename(columns={'Description': 'MainCategory', 'Amount': 'Amount ($)'}, inplace=True) # This line seems to have a bug, but we will leave it as is per instructions.
-                    income_by_cat = income_summary.groupby('MainCategory')['Amount ($)'].sum().reset_index()
-
-                    chart_df = pd.concat([expenses_by_cat, income_by_cat], ignore_index=True)
-
-                    fig = px.pie(chart_df, names='MainCategory', values='Amount ($)', title='Income vs. Spending by Category', hole=0.3)
+                    fig = px.pie(expenses_by_cat, names='MainCategory', values='Amount ($)', title='Spending by Category', hole=0.3)
                     fig.update_traces(textposition='inside', textinfo='percent+label')
                     st.plotly_chart(fig, width='stretch')
                 with col2:
@@ -1062,6 +1089,21 @@ with tab_importer:
                         st.rerun()
 
 with tab_history:
+    st.subheader("Reviewed Credit History")
+    try:
+        credit_history = pd.read_sql(
+            'SELECT credit_date AS "Date", description AS "Description", credit_type AS "Type", amount AS "Amount" '
+            'FROM "CashCredits" ORDER BY credit_date DESC, id DESC LIMIT 50',
+            get_engine(),
+        )
+        if credit_history.empty:
+            st.info("No reviewed credits saved yet.")
+        else:
+            st.caption("Income is separate from transfers and refunds. Dividend income may also be recorded in the dividend tracker.")
+            st.dataframe(credit_history.style.format({"Amount": "${:,.2f}"}), width='stretch', hide_index=True)
+    except Exception as exc:
+        st.error(f"Could not load reviewed credits: {exc}")
+    st.divider()
     st.subheader("📊 Spending Over Time")
     try:
         # Fetch all expenses for charting purposes

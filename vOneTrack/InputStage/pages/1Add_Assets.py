@@ -22,6 +22,7 @@ if parent_dir not in sys.path:
 from googleapi import create_google_service, get_messages_from_sender
 from Calculate_dividend import DividendCalculator
 from Portfolio_updater import PortfolioUpdater 
+from super_metrics import calculate_super_balance_metrics
 
 def get_engine():
     """Utility to create a SQLAlchemy engine to resolve Pandas UserWarnings."""
@@ -369,17 +370,17 @@ with tab_super:
     if super_data is None:
         latest_val = None
         m1.metric("🏦 Current Super Balance", "Unavailable")
+        m2.metric("📈 Last Growth Step", "Unavailable")
     else:
-        latest_combined_super_balance = (
-            super_data.sort_values('recorded_date')
-            .drop_duplicates('super_name', keep='last')['value_aud']
-            .sum()
-        )
-        latest_val = latest_combined_super_balance if not super_data.empty else 0
-        m1.metric("🏦 Current Super Balance", f"${latest_val:,.2f}")
-        if len(super_data) > 1:
-            prev_val = super_data['value_aud'].iloc[-2]
-            change = latest_val - prev_val
+        latest_val, previous_val = calculate_super_balance_metrics(super_data)
+        if latest_val is None:
+            m1.metric("🏦 Current Super Balance", "Unavailable")
+        else:
+            m1.metric("🏦 Current Super Balance", f"${latest_val:,.2f}")
+        if previous_val is None:
+            m2.metric("📈 Last Growth Step", "Unavailable")
+        else:
+            change = latest_val - previous_val
             m2.metric("📈 Last Growth Step", f"${change:,.2f}", delta=f"${change:,.2f}")
 
     st.subheader("📝 Log New Balance Check")

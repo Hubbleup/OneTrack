@@ -17,6 +17,11 @@ if parent_dir not in sys.path:
     sys.path.append(parent_dir)
 
 from auth import check_auth, logout
+from dividend_display import (
+    DIVIDEND_PER_SHARE_NUMBER_FORMAT,
+    format_dividend_per_share,
+    load_yield_announcement_data,
+)
 
 check_auth()
 logout()
@@ -162,11 +167,19 @@ with m_col2:
 st.subheader("📢 Current Yields & Announcements")
 try:
     engine = viz._get_engine()
-    # Postgres TO_TIMESTAMP for unix epoch
-    yield_df = pd.read_sql_query('SELECT "Ticker", "Dividend_Yield" as "Yield %", "Annual_Dividend" as "Div/Share", TO_TIMESTAMP("Last_Ex_Date")::date as "Last Ex-Date" FROM "Investment" WHERE "Annual_Dividend" > 0', engine)
-    st.dataframe(yield_df, width='stretch', hide_index=True)
+    yield_df = load_yield_announcement_data(engine)
+    st.dataframe(
+        yield_df,
+        column_config={
+            "Yield %": st.column_config.NumberColumn(format="%.2f%%"),
+            "Div/Share": st.column_config.NumberColumn(format=DIVIDEND_PER_SHARE_NUMBER_FORMAT),
+            "Last Ex-Date": st.column_config.DateColumn(format="DD/MM/YYYY"),
+        },
+        width='stretch',
+        hide_index=True,
+    )
 except Exception as exc:
-    st.error(f"Unable to load yield and announcement data: {exc}")
+    st.error(f"Unable to load yield and announcement data ({type(exc).__name__}): {exc}")
 
 # --- 7. ANALYTICS SECTION ---
 st.divider()
@@ -195,6 +208,9 @@ st.divider()
 st.subheader("🗓️ Recent Dividend Payments Received")
 recent_df = viz.fetch_recent_payments(limit=5)
 if not recent_df.empty:
-    st.table(recent_df.style.format({'Per Share': '${:.0f}', 'Total': '${:.2f}'}))
+    st.table(recent_df.style.format({
+        'Per Share': format_dividend_per_share,
+        'Total': '${:.2f}',
+    }))
 else:
     st.info("No historical payments found.")
