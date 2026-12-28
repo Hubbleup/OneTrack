@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy import create_engine
 import urllib.parse
 import sys
+import os
 
 class DividendVisualizer:
     def __init__(self):
@@ -112,7 +113,7 @@ class DividendVisualizer:
         fig_bar.show()
 
 if __name__ == "__main__":
-    DEFAULT_DB = "onetrack.db"
+    DEFAULT_DB = os.path.join(os.path.dirname(__file__), "onetrack.db")
     DB_PATH = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_DB
 
     try:

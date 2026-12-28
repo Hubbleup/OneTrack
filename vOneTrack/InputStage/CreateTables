@@ -3,7 +3,7 @@ import sqlite3
 
 # 1. Connect to the database file
 # In SQLite, the file acts as the 'Schema'
-db_path = "onetrack.db"
+db_path = os.path.join(os.path.dirname(__file__), "onetrack.db")
 conn = sqlite3.connect(db_path)
 cursor = conn.cursor()
 
